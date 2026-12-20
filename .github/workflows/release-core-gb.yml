@@ -1,0 +1,98 @@
+name: Release core-gb
+
+# Membangun pack core-gb dari source Gambatte (commit terpin) lalu
+# menerbitkannya sebagai aset release core-gb-1.0.0. Pack tidak di-commit.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [".github/workflows/release-core-gb.yml"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      COMMIT: c0d68b5558324305da54bd5d1a31af66c4b0bf5a
+      TAG: core-gb-1.0.0
+    steps:
+      - name: Pasang NDK r26d
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      - name: Ambil source Gambatte
+        run: |
+          git clone https://github.com/libretro/gambatte-libretro.git src
+          git -C src fetch --depth 1 origin "$COMMIT"
+          git -C src checkout -q "$COMMIT"
+
+      - name: Build core arm64-v8a
+        working-directory: src
+        env:
+          TC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          CFLAGS=-DHAVE_NO_LANGEXTRA CXXFLAGS=-DHAVE_NO_LANGEXTRA \
+          make -j"$(nproc)" platform=unix HAVE_NETWORK=0 \
+            CC="$TC/aarch64-linux-android24-clang" \
+            CXX="$TC/aarch64-linux-android24-clang++" \
+            LDFLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384"
+          "$TC/llvm-nm" -D gambatte_libretro.so | grep -E ' T retro_(init|run|load_game)$'
+
+      - name: Kemas pack
+        env:
+          TC: ${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          mkdir -p stage/lib/arm64-v8a
+          cp src/gambatte_libretro.so stage/lib/arm64-v8a/gambatte_libretro_android.so
+          "$TC/llvm-strip" stage/lib/arm64-v8a/gambatte_libretro_android.so
+          cp src/COPYING stage/LICENSE
+          cat > stage/runtime.json <<'JSON'
+          {"id":"core-gb","name":"Gambatte (Game Boy / Color)","engine":"gb","version":"1.0.0","abi":"arm64-v8a","license":"GPL-2.0","sourceUrl":"https://github.com/libretro/gambatte-libretro","lib":"lib/arm64-v8a/gambatte_libretro_android.so","status":"beta","minApp":48}
+          JSON
+          cat > stage/SOURCE.txt <<EOF
+          Gambatte libretro core (Game Boy / Game Boy Color), lisensi GPL-2.0 (lihat LICENSE).
+          Sumber: https://github.com/libretro/gambatte-libretro
+          Commit: $COMMIT
+          Build: workflow release-core-gb di repo rpgm-runtimes (NDK r26d, aarch64-linux-android24, platform=unix HAVE_NETWORK=0 HAVE_NO_LANGEXTRA, libc++ statis).
+          EOF
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile("core-gb-1.0.0.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for base, _, files in os.walk("stage"):
+                  for f in sorted(files):
+                      p = os.path.join(base, f)
+                      info = zipfile.ZipInfo(os.path.relpath(p, "stage"), (1980, 1, 1, 0, 0, 0))
+                      info.external_attr = 0o644 << 16
+                      z.writestr(info, open(p, "rb").read())
+          PY
+          ls -l core-gb-1.0.0.zip
+          sha256sum core-gb-1.0.0.zip
+
+      - name: Terbitkan release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<EOF
+          ## Bahasa Indonesia
+
+          Pack runtime **core-gb 1.0.0** untuk RPGM Player: core Gambatte (Game Boy / Game Boy Color), arm64-v8a. Install 1 klik dari aplikasi: Pengaturan → Runtime → Gambatte → Install.
+
+          Lisensi: GPL-2.0 (file LICENSE di dalam pack). Source: https://github.com/libretro/gambatte-libretro commit \`$COMMIT\`, dibangun workflow repo ini dengan NDK r26d.
+
+          ## English
+
+          **core-gb 1.0.0** runtime pack for RPGM Player: Gambatte core (Game Boy / Game Boy Color), arm64-v8a. One-click install from the app: Settings → Runtime → Gambatte → Install.
+
+          License: GPL-2.0 (LICENSE file inside the pack). Source: https://github.com/libretro/gambatte-libretro commit \`$COMMIT\`, built by this repo's workflow with NDK r26d.
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" core-gb-1.0.0.zip --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" core-gb-1.0.0.zip \
+              --title "core-gb 1.0.0 (Gambatte GB/GBC)" \
+              --notes-file notes.md --repo "$GITHUB_REPOSITORY"
+          fi
